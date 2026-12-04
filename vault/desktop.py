@@ -19,7 +19,7 @@ import threading
 from urllib.parse import urlsplit
 import warnings
 
-from . import aws_read, scope
+from . import aws_read, scope, totp
 from .aws_session import AwsSession
 from .desktop_auth import (
     DEFAULT_MINUTES, ORIGIN, WINDOW_MINUTES, Approval, serve,
@@ -255,6 +255,9 @@ def load_policy(home):
 
 
 class DesktopScope(scope.Scope):
+    mode_name = "desktop"
+    instance_label = "Codex Desktop on this Linux host"
+
     def __init__(self, runtime, bw, home, *, fixture=False):
         profiles = {} if fixture else scope.aws_profiles(Path("~/.aws/config").expanduser())
         policy = {} if fixture else load_policy(home)
@@ -264,6 +267,12 @@ class DesktopScope(scope.Scope):
         self.registry = [] if fixture else aws_read.load_registry(home / "aws.json")
         self.instance = None
         self.mobile_approval = None
+
+    def owner(self, pid, *, operator):
+        return current_desktop() if operator else process_owner(pid)
+
+    def instance_alive(self, root):
+        return root in desktop_instances()
 
     def eligible(self, item, kind, folders):
         folder = item.get("folderId")
@@ -358,12 +367,18 @@ class DesktopScope(scope.Scope):
                 raise scope.Rejected("Approval was cancelled. Request a new one in Codex.")
             if type(minutes) is not int or minutes not in WINDOW_MINUTES:
                 raise scope.Rejected("Choose a supported Vault window.")
-            if root not in desktop_instances():
-                raise scope.Rejected("That Desktop Codex instance has closed.")
-            if not self.fixture and account(self.bw, self.appdata, self.policy["server"]) != self.policy["account_id"]:
-                raise scope.Rejected("Bitwarden CLI signed in to the wrong account.")
-            token = "fixture" if self.fixture else open_bw(self.bw, self.appdata, password)
+            if not self.instance_alive(root):
+                raise scope.Rejected("That Codex instance has closed.")
+            if self.fixture:
+                token = "fixture"
+            else:
+                with scope.private_lock(self.appdata.parent / ".bw.lock"):
+                    if account(self.bw, self.appdata, self.policy["server"]) != self.policy["account_id"]:
+                        raise scope.Rejected("Bitwarden CLI signed in to the wrong account.")
+                    token = open_bw(self.bw, self.appdata, password)
             aws, ssh = self.collect(token)
+            if not self.instance_alive(root):
+                raise scope.Rejected("That Codex instance has closed.")
             self.close()
             self.instance = root
             self.token = token
@@ -452,17 +467,17 @@ class DesktopScope(scope.Scope):
 
     def dispatch(self, message, pid):
         op = message["op"]
-        # A local terminal may ask the owner to approve a window. Only Desktop
-        # descendants can exercise it. Browser WebAuthn still gates unlock.
+        # Desktop terminal helpers can request a window. Tool operations use
+        # the authenticated process tree.
         operator_ops = {"terminal-status", "terminal-approval", "terminal-lock"}
-        root = current_desktop() if op in operator_ops else process_owner(pid)
+        root = self.owner(pid, operator=op in operator_ops)
         if root is None:
-            raise scope.Rejected("Vault is available only to the installed Desktop Codex instance.")
+            raise scope.Rejected(f"Vault is available only to its configured {self.mode_name} Codex instance.")
         with self.guard:
             if self.token and not self.remaining():
                 self.close()
             if op in {"status", "terminal-status"}:
-                return {"mode": "fixture" if self.fixture else "desktop", "unlocked": self.instance == root and bool(self.remaining()),
+                return {"mode": "fixture" if self.fixture else self.mode_name, "unlocked": self.instance == root and bool(self.remaining()),
                         "remaining_seconds": self.remaining() if self.instance == root else 0}
             if op in {"request-approval", "terminal-approval"}:
                 return self.approval_links(root)
@@ -475,7 +490,7 @@ class DesktopScope(scope.Scope):
                 if op in {"find", "aws-read", "aws-identity", "ssh-status"}:
                     return {"unlocked": False, "approval_required": True,
                             **self.approval_links(root)}
-                raise scope.Rejected("Desktop Vault is locked. Request approval once for this instance.")
+                raise scope.Rejected("Vault is locked. Request approval once for this instance.")
             if op == "find":
                 return self.find(message["kind"], message["query"])
             if op == "aws-read":
@@ -485,14 +500,14 @@ class DesktopScope(scope.Scope):
             elif op == "ssh-status":
                 result = self.ssh_status(message["host"], message["unit"])
             else:
-                raise scope.Rejected("Unsupported Desktop Vault operation.")
+                raise scope.Rejected("Unsupported Vault operation.")
             if not self.remaining():
                 self.close()
                 raise scope.Rejected("Vault window expired.")
             return result
 
     def approval_links(self, root):
-        url = self.approval.request({"root": root, "label": "Codex Desktop on this Linux host"})
+        url = self.approval.request({"root": root, "label": self.instance_label})
         links = {"url": url}
         if self.mobile_approval is not None:
             links["mobile_url"] = self.mobile_approval.link(url.split("#", 1)[1])
@@ -520,14 +535,17 @@ class DesktopHandler(socketserver.BaseRequestHandler):
 
 
 def desktop_serve(args, home):
-    if not (home / "security-key.json").is_file():
-        raise scope.Rejected("Enroll an external security key before starting the Desktop broker.")
     path = endpoint()
     path.parent.mkdir(mode=0o700, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="vd-", dir=path.parent) as runtime:
         desktop = DesktopScope(runtime, args.bw, home, fixture=args.fixture)
         context = b"fixture" if args.fixture else envelope_context(desktop.policy)
-        desktop.approval = Approval(home / "security-key.json", context=context, unlock=desktop.open)
+        key = home / "security-key.json"
+        authenticator = totp.Authenticator(home, context)
+        if not (key.is_file() or authenticator.available()):
+            raise scope.Rejected("Enroll a security key or authenticator before starting the Desktop broker.")
+        desktop.approval = Approval(key if key.is_file() else None, context=context, unlock=desktop.open,
+                                    authenticator=authenticator)
         http = serve(desktop.approval)
         mobile_http = None
         mobile_key = home / "mobile-security-key.json"
@@ -548,11 +566,14 @@ def desktop_serve(args, home):
                 try:
                     while not stop.is_set():
                         if (mobile_http is None and next_mobile_attempt <= scope.boot_time()
-                                and mobile_key.is_file()):
+                                and (mobile_key.is_file() or (
+                                    authenticator.available() and (home / "mobile.json").is_file()
+                                ))):
                             try:
                                 origin, transport = mobile_config(home)
-                                mobile = Approval(mobile_key, origin=origin, shared=desktop.approval, context=context,
-                                                  unlock=desktop.open)
+                                mobile = Approval(mobile_key if mobile_key.is_file() else None, origin=origin,
+                                                  shared=desktop.approval, context=context, unlock=desktop.open,
+                                                  authenticator=authenticator)
                                 mobile_http = serve(mobile, **transport)
                                 desktop.mobile_approval = mobile
                             except (scope.Rejected, OSError, ValueError):
@@ -589,9 +610,9 @@ def main(args):
         if "error" in result:
             raise scope.Rejected(result["error"])
         if args.command == "desktop-unlock":
-            print(f"Open in your desktop browser and confirm with your security key: {result['url']}")
+            print(f"Open in your desktop browser and approve this Codex window: {result['url']}")
             if "mobile_url" in result:
-                print(f"Open on your phone and approve with a passkey: {result['mobile_url']}")
+                print(f"Open on your phone if it can reach this private HTTPS address: {result['mobile_url']}")
         else:
             print(json.dumps(result))
         return 0

@@ -5,13 +5,15 @@ description: Use connected Codex Vault for AWS inventory and SSH service status.
 
 # Codex Vault
 
-Use the bundled `vault-desktop` MCP server in Linux Codex Desktop. Use
+Use the bundled `vault-desktop` MCP server in Linux Codex Desktop or in
+a CLI instance started with `codex-vault run -- codex`. Use
 `vault_find` with kind `aws` or `ssh` and the target name from the request.
 If the tool reports `approval_required`, show its browser approval link in the
 current chat and wait for confirmation. Use `mobile_url` if the user requests
 phone approval and their phone can reach that HTTPS address. Retry after the
-user confirms. One approval covers the active Desktop instance for the time
-selected in the browser.
+user confirms. One approval covers the current Codex instance for the time
+selected in the browser. The browser offers the security key or the
+master password plus an authenticator code based on this host's enrollment.
 
 If a target is ambiguous, ask which displayed candidate to use before calling
 the AWS or SSH tool. Use `vault_aws_identity` for account and principal checks,

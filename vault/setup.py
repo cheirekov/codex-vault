@@ -8,10 +8,13 @@ import secrets
 import subprocess
 import sys
 import threading
+from socket import gethostname
 
-from .desktop import VAULT_HOME, account, desktop_registration, load_policy, server_url
+from .desktop import (VAULT_HOME, account, desktop_registration, envelope_context,
+                      load_policy, local_password, open_bw, server_url)
 from .desktop_auth import ApprovalServer, Handler
-from .scope import Rejected, bw_environment
+from .scope import Rejected, bw_environment, private_lock
+from .totp import Authenticator
 
 
 class SetupHandler(Handler):
@@ -109,9 +112,31 @@ def main(args):
         if args.server and (home / "policy.json").exists():
             if server_url(args.server) != load_policy(home)["server"]:
                 raise Rejected("The Vault address has changed. Follow the endpoint migration guide.")
-        connect(args, home)
-        if not (home / "security-key.json").exists():
+        policy = connect(args, home)
+        if args.totp:
+            authenticator = Authenticator(home, envelope_context(policy))
+            if not authenticator.available():
+                enroll_totp(args.bw, home, policy, authenticator)
+        elif not (home / "security-key.json").exists():
             args.fixture, args.mobile = False, False
             desktop_registration(args, home)
-        print("Vault connected. Start codex-vault.service and open the Codex plugin.")
+        print("Vault connected. Open the Codex plugin in Desktop or start codex-vault run -- codex.")
+    return 0
+
+
+def enroll_totp(bw, home=None, policy=None, authenticator=None):
+    if not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
+        raise Rejected("Enroll the authenticator from your own interactive terminal.")
+    home = home or VAULT_HOME / "production"
+    policy = policy or load_policy(home)
+    authenticator = authenticator or Authenticator(home, envelope_context(policy))
+    if authenticator.available():
+        raise Rejected("A Codex Vault authenticator is already enrolled.")
+    password = local_password("Vault master password: ")
+    appdata = home / "bw"
+    with private_lock(home / ".bw.lock"):
+        if account(bw, appdata, policy["server"]) != policy["account_id"]:
+            raise Rejected("The Vault CLI cache belongs to another account.")
+        open_bw(bw, appdata, password)
+    authenticator.enroll(password, gethostname())
     return 0

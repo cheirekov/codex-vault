@@ -1,39 +1,45 @@
 """Desktop tools expose status, approval URLs, and bounded operational results."""
 
 import json
+import os
+from pathlib import Path
 import socket
 
 from mcp.server.fastmcp import FastMCP
 
 from .desktop import endpoint
+from .cli_session import SOCKET_ENV
 from .scope import send
 
 mcp = FastMCP("vault-desktop")
 
 
 def call(op, **fields):
+    cli_socket = os.environ.get(SOCKET_ENV) if not op.startswith("terminal-") else None
     try:
         with socket.socket(socket.AF_UNIX) as conn:
             conn.settimeout(45)
-            conn.connect(str(endpoint()))
+            conn.connect(str(Path(cli_socket) if cli_socket else endpoint()))
             send(conn, {"op": op, **fields})
             with conn.makefile("rb") as stream:
                 data = stream.readline(128 * 1024)
         response = json.loads(data)
         return response["result"] if response.get("ok") else {"error": response["error"]}
     except (OSError, ValueError):
+        if cli_socket:
+            return {"error": "This Codex CLI Vault session has ended. Start a new codex-vault run."}
         return {"error": "Desktop Vault broker is unavailable. Run codex-vault setup, then start codex-vault.service."}
 
 
 @mcp.tool()
 def vault_status() -> dict:
-    """Check the Vault window for Desktop Codex. If locked, call vault_request_approval and show the link in chat."""
+    """Check the Vault window for this Codex instance. If locked, call vault_request_approval and show the link in chat."""
     return call("status")
 
 
 @mcp.tool()
 def vault_request_approval() -> dict:
-    """Get YubiKey and, when available, mobile passkey links for this Desktop instance. Show the appropriate link in chat."""
+    """Get browser approval links for this Codex instance. Show the applicable link in chat."""
     return call("request-approval")
 
 
@@ -69,5 +75,5 @@ def vault_ssh_status(host: str, unit: str) -> dict:
 
 @mcp.tool()
 def vault_lock() -> dict:
-    """Close the current Desktop instance's Vault window."""
+    """Close this Codex instance's Vault window."""
     return call("lock")

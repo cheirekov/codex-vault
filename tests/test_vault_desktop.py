@@ -125,7 +125,7 @@ class DesktopWindowTests(unittest.TestCase):
 class ApprovalResultTests(unittest.TestCase):
     def setUp(self):
         self.unlock = Mock()
-        self.approval = Approval(None, unlock=self.unlock)
+        self.approval = Approval(Path("unused-security-key.json"), unlock=self.unlock)
         self.instance = {"root": (1000, 10), "label": "Codex test"}
         self.ticket = self.approval.request(self.instance).split("#", 1)[1]
         self.cancelled = self.approval.requests[self.ticket]["cancelled"]

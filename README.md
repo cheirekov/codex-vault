@@ -1,16 +1,18 @@
 # Codex Vault
 
 Codex Vault uses a self-hosted Vaultwarden account for AWS reads and SSH
-service status in Linux Codex Desktop. It uses the official Bitwarden CLI.
-Approve a 30-, 60-, or 90-minute window with a FIDO2 security key when a
-Codex task needs Vault. The window applies across chats in the same running
-Desktop instance. The existing Bitwarden browser and mobile apps continue
+service status in Linux Codex Desktop and CLI. It uses the official Bitwarden CLI.
+Approve a 30-, 60-, or 90-minute window with a FIDO2 security key or a
+master password and authenticator code. The window applies across chats in
+the same running Desktop instance or to one launch of the CLI.
+The existing Bitwarden browser and mobile apps continue
 to connect to Vaultwarden directly.
 
 ## Requirements
 
-Use Linux with a systemd user session, Nix with flakes enabled, and a
-trusted HTTPS origin for Vaultwarden. The launcher recognizes the Desktop
+Use Linux with a private user runtime directory, Nix with flakes enabled,
+and a trusted HTTPS origin for Vaultwarden. Desktop uses a systemd user
+session. The launcher recognizes the Desktop
 executable at `/usr/lib/chatgpt/ChatGPT` and its bundled
 `resources/codex`. For another installation layout, set both absolute
 paths in a user-service drop-in with `CODEX_VAULT_DESKTOP_APP` and
@@ -18,8 +20,9 @@ paths in a user-service drop-in with `CODEX_VAULT_DESKTOP_APP` and
 and process ancestry checks guard which Desktop instance can use an
 approved window.
 
-Use a FIDO2 key and browser that support WebAuthn PRF. A modern Chromium
-browser is a good starting point. For SSH, the host must already have a
+For security-key approval, use a FIDO2 key and browser that support
+WebAuthn PRF. A modern Chromium browser is a good starting point. For
+SSH service checks, the host must already have a
 verified host key in `known_hosts`. SSH operation
 also requires working unprivileged user namespaces for Bubblewrap.
 
@@ -72,6 +75,60 @@ lock the same Desktop from a terminal:
 "$profile/bin/codex-vault" desktop-lock
 ```
 
+## Run Codex CLI
+
+Install the same marketplace plugin in the Codex configuration used by
+the CLI. Start it with the installed runtime:
+
+```bash
+"$HOME/.local/share/codex-vault/profile/bin/codex-vault" run -- codex
+```
+
+The first Vault-backed task returns a loopback browser link. Selecting
+30, 60, or 90 minutes approves the typed AWS and SSH entries available to
+this launch. A separate launch starts locked even on the same host.
+Closing Codex ends the window, releases the Unix socket, and closes the
+approval listener. Ordinary CLI launches can use the Vault plugin when
+started through this wrapper.
+
+### TOTP and SSH
+
+On a host with an existing enrollment, add the authenticator fallback
+from your interactive terminal. Scan the QR code in a phone authenticator
+and confirm with the displayed code. Use a separate account label for
+each enrolled host. The QR code contains the TOTP seed.
+
+```bash
+codex-vault enroll-totp
+```
+
+For a new headless host, use `codex-vault setup --server
+https://vault.example.org --totp` to connect the account and enroll the
+authenticator in one setup flow. Each approval then takes the Vault
+master password and a fresh code. The TOTP seed is encrypted locally
+under a password-derived key. A code can be used once across Desktop
+and CLI on this host, with failed attempts rate-limited.
+
+For a CLI running on another host, forward the same loopback port in
+both directions of the address mapping. On your workstation run:
+
+```bash
+ssh -o ExitOnForwardFailure=yes -L 48656:127.0.0.1:48656 example-host
+```
+
+In that SSH session run:
+
+```bash
+codex-vault run --approval-port 48656 -- codex
+```
+
+Open the returned `http://localhost:48656/approve#…` link on the
+workstation. Choose **Master password + authenticator code** if you
+have enrolled that method on the remote host. The SSH tunnel carries
+the browser request to the remote host's loopback listener. The
+remote CLI uses its own Vault account cache, policy and AWS/SSH routes.
+Use a different forwarded port for another simultaneous CLI launch.
+
 ## Connect technical entries
 
 Store these technical records in actual Bitwarden folders named
@@ -116,9 +173,12 @@ copy of [the example](examples/mobile.json.example) at
 HTTPS address, bind address, allowed networks, and paths to the TLS files.
 The private key file must be accessible only to its owner. Run
 `codex-vault desktop-enroll --mobile` from the Desktop terminal and open
-the printed link on the phone to register a PRF-capable passkey. The running
-broker picks up the enrolled listener. For remotely controlled chats, verify
-separately that the phone can reach this HTTPS address.
+the printed link on the phone to register a PRF-capable passkey, or enroll
+the authenticator on the host to offer **Master password + authenticator
+code** on that listener. The Desktop broker picks up the configured
+listener. For CLI, start with `codex-vault run --mobile -- codex` and
+use a private HTTPS port that is free on the host. For remotely controlled
+chats, verify separately that the phone can reach this HTTPS address.
 
 ## Local state and endpoint changes
 
@@ -150,10 +210,9 @@ the new runtime setup first. At cutover, disable the old MCP entry with
 the same name, then enable the plugin in Desktop. Keep the previous
 service and configuration available for rollback.
 
-The first release targets a self-hosted Vaultwarden deployment and
-Linux Desktop. Bitwarden Cloud login, standalone CLI Vault access, and
-approval from a phone without a route to the Desktop host are outside
-the tested release scope.
+The supported account endpoint is a self-hosted Vaultwarden deployment.
+Phone approval requires an available private HTTPS listener and a
+route from the phone to the host.
 
 ## Verify the package
 

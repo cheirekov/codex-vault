@@ -1,6 +1,8 @@
 """Local broker state and validated technical entry metadata."""
 
 import configparser
+from contextlib import contextmanager
+import fcntl
 import json
 import math
 import os
@@ -39,6 +41,14 @@ def private_runtime():
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise Rejected("Vault requires a private Linux user runtime directory.")
     return path
+
+
+@contextmanager
+def private_lock(path):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
 
 
 def bw_environment(path, session=None):
@@ -182,11 +192,12 @@ class Scope:
         self.agents.clear()
 
     def bw_call(self, token, *parts, load=True):
-        result = subprocess.run(
-            [self.bw, *parts, "--nointeraction"], env=bw_environment(self.appdata, token),
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if load else subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, timeout=30, check=False,
-        )
+        with private_lock(self.appdata.parent / ".bw.lock"):
+            result = subprocess.run(
+                [self.bw, *parts, "--nointeraction"], env=bw_environment(self.appdata, token),
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if load else subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=30, check=False,
+            )
         if result.returncode:
             raise Rejected("Bitwarden CLI could not sync or read the approved entries.")
         return json.loads(result.stdout) if load else None
