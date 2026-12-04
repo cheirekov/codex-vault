@@ -1,0 +1,14 @@
+[Unit]
+Description=Codex Vault approval broker
+
+[Service]
+ExecStart=%h/.local/share/codex-vault/profile/bin/codex-vault desktop-serve
+Restart=on-failure
+RestartSec=5s
+RuntimeDirectory=codex-vault
+RuntimeDirectoryMode=0700
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

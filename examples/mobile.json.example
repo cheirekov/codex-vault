@@ -1,0 +1,7 @@
+{
+  "origin": "https://approval.example.org:48654",
+  "bind": "192.168.10.10",
+  "allowed_networks": ["192.168.10.0/24"],
+  "certificate": "/path/to/approval-fullchain.pem",
+  "private_key": "/path/to/approval-key.pem"
+}

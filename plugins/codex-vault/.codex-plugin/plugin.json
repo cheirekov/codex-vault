@@ -1,0 +1,17 @@
+{
+  "name": "codex-vault",
+  "version": "0.1.0",
+  "description": "Use a self-hosted Vaultwarden account for approved AWS reads and SSH service checks in Linux Codex Desktop.",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Codex Vault",
+    "shortDescription": "Approve short Vault windows for AWS and SSH checks.",
+    "category": "Developer Tools",
+    "defaultPrompt": [
+      "Check whether Codex Vault is connected.",
+      "Find a Vault-backed AWS environment by name.",
+      "Check a systemd service on a Vault-backed SSH host."
+    ]
+  }
+}

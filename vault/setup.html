@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Connect Vault to Codex</title>
+    <link rel="stylesheet" href="/approval.css">
+    <script defer src="/setup.js"></script>
+  </head>
+  <body>
+    <main>
+      <h1>Connect Vault to Codex</h1>
+      <form id="setup">
+        <p>Self-hosted Vaultwarden</p>
+        <label for="server">Vault HTTPS address</label>
+        <input id="server" name="server" type="url" required
+               maxlength="280" placeholder="https://vault.example.org">
+        <button type="submit">Connect Vault</button>
+      </form>
+      <p id="status" role="status" aria-live="polite"></p>
+    </main>
+  </body>
+</html>

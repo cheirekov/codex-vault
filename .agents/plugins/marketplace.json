@@ -1,0 +1,20 @@
+{
+  "name": "codex-vault",
+  "interface": {
+    "displayName": "Codex Vault"
+  },
+  "plugins": [
+    {
+      "name": "codex-vault",
+      "source": {
+        "source": "local",
+        "path": "./plugins/codex-vault"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_USE"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

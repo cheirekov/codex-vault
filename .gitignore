@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+result
+result-*
+*.pem
+*.key
+*.sqlite*
+*.env
+policy.json
+aws.json
+mobile.json
+*security-key.json

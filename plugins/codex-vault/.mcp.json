@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "vault-desktop": {
+      "command": "/bin/sh",
+      "args": [
+        "-c",
+        "exec \"$HOME/.local/share/codex-vault/profile/bin/codex-vault\" desktop-mcp"
+      ]
+    }
+  }
+}

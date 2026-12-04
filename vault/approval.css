@@ -1,0 +1,30 @@
+:root {
+  color-scheme: light dark;
+  font: 1.05rem/1.5 system-ui, sans-serif;
+}
+main {
+  max-width: 39rem;
+  margin: 12vh auto 0;
+  padding: 1.5rem;
+}
+h1 { line-height: 1.15; }
+#window { margin: 0 0 1em; }
+input, select {
+  font: inherit;
+  padding: 0.3em 0.5em;
+}
+form label, form input {
+  display: block;
+  margin-bottom: 0.6em;
+}
+form input {
+  box-sizing: border-box;
+  width: min(100%, 28rem);
+}
+button {
+  font: inherit;
+  font-weight: 650;
+  padding: 0.6em 1em;
+  border: 1px solid;
+  border-radius: 0.4em;
+}

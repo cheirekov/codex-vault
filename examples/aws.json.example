@@ -1,0 +1,10 @@
+[
+  {
+    "name": "example-dev",
+    "profile": "example-dev",
+    "account_id": "123456789012",
+    "principal_arn": "arn:aws:iam::123456789012:role/ExampleReadOnly",
+    "region": "eu-west-1",
+    "aliases": ["example development"]
+  }
+]
