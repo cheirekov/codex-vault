@@ -10,7 +10,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 from vault import scope, totp
 
@@ -181,6 +183,25 @@ class CliApprovalTests(unittest.TestCase):
             with self.assertRaisesRegex(scope.Rejected, "Too many"):
                 auth.verify(password, otp)
             self.assertNotIn(password, auth.path.read_text())
+
+    def test_enrollment_retries_an_invalid_code_with_the_same_qr(self):
+        seed, now = b"synthetic-test-seed1", 4200
+        code = totp.code_for(seed, now // 30)
+        tty = Mock(isatty=Mock(return_value=True))
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch("vault.totp.sys", SimpleNamespace(stdin=tty, stdout=tty, stderr=tty)),
+            patch("vault.totp.secrets.token_bytes", side_effect=[seed, b"\x00" * 2, b"\x00" * 16, b"\x01" * 12]),
+            patch("vault.totp.time.time", return_value=now),
+            patch("vault.totp.subprocess.run", return_value=SimpleNamespace(returncode=0)) as qr,
+            patch("vault.desktop.local_password", side_effect=[b"", code.encode()]) as prompt,
+            patch("builtins.print"),
+        ):
+            auth = totp.Authenticator(Path(temporary), b"fixture")
+            auth.enroll(b"fixture password", "test-host")
+            self.assertTrue(auth.available())
+            self.assertEqual(prompt.call_count, 2)
+            qr.assert_called_once()
 
 
 if __name__ == "__main__":

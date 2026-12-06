@@ -110,18 +110,30 @@ class Authenticator:
                 raise Rejected("A Codex Vault authenticator is already enrolled.")
             seed = secrets.token_bytes(20)
             encoded = base64.b32encode(seed).decode()
+            label = f"{label} {secrets.token_hex(2)}"
             uri = "otpauth://totp/" + quote(f"Codex Vault:{label}", safe="") + "?" + urlencode({
                 "secret": encoded, "issuer": "Codex Vault", "algorithm": "SHA1",
                 "digits": 6, "period": 30,
             })
-            print("Scan this QR in your authenticator and keep it out of chat and recordings.", flush=True)
+            print(f"Scan this QR and select account {label} in your authenticator.", flush=True)
+            print("Keep the QR out of chat and recordings.", flush=True)
             result = subprocess.run(["qrencode", "-t", "UTF8", "-m", "2"], input=uri.encode(),
                                     stderr=subprocess.DEVNULL, check=False)
             if result.returncode:
                 raise Rejected("Could not show the authenticator QR.")
             from .desktop import local_password
-            code = local_password("New authenticator code: ").decode()
-            step = matching_step(seed, code, time.time())
+            print("Type the six digits and press Enter. The terminal hides what you type.", flush=True)
+            for attempt in range(3):
+                code = local_password("New authenticator code (hidden): ").decode()
+                try:
+                    step = matching_step(seed, code, time.time())
+                    break
+                except Rejected:
+                    if attempt < 2:
+                        print(f"Code did not match account {label}. Use its current code and try again.",
+                              file=sys.stderr)
+            else:
+                raise Rejected("Registration stopped after three incorrect codes. Start again with a fresh QR code.")
             save(self.state, {"last_step": step, "failures": []})
             save(self.path, self.protect(seed, password))
         print("Codex Vault authenticator enrolled.")
