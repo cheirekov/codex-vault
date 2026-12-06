@@ -1,28 +1,27 @@
-"""Verify an explicit AWS principal before running a supported read."""
+"""Execute SDK operations with the credentials of a verified AWS principal."""
 
+import base64
 import json
 import os
 import re
 from itertools import islice
 
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError, UnknownServiceError
 from botocore.loaders import Loader
+from botocore.response import StreamingBody
 from botocore.session import Session
 
 from . import scope
 
 ACCOUNT = re.compile(r"[0-9]{12}\Z")
 PRINCIPAL = re.compile(r"arn:(aws(?:-[a-z]+)*):iam::([0-9]{12}):(role|user)/([\w+=,.@/-]+)\Z")
-OPERATIONS = {
-    "s3": {"list_buckets", "head_bucket", "get_bucket_lifecycle_configuration",
-           "get_bucket_versioning", "get_bucket_encryption", "get_public_access_block",
-           "get_bucket_replication", "get_object_lock_configuration",
-           "list_bucket_inventory_configurations", "list_object_versions"},
-    "rds": {"describe_db_instances", "describe_db_clusters", "describe_db_snapshots",
-            "describe_db_cluster_snapshots", "describe_db_instance_automated_backups"},
-    "ecs": {"list_clusters", "describe_clusters", "list_services", "list_tasks"},
-}
+SERVICE = re.compile(r"[a-z0-9][a-z0-9-]*\Z")
+OPERATION = re.compile(r"[A-Za-z][A-Za-z0-9_-]*\Z")
+SECRET_FIELDS = {"secretaccesskey", "sessiontoken", "securitytoken", "accesskeyid",
+                 "secretstring", "secretbinary", "password", "privatekey", "authorizationtoken",
+                 "accesstoken", "refreshtoken", "clientsecret", "plaintext", "decryptedprivatekey"}
+STREAM_BYTES = 64 * 1024
 
 
 def load_registry(path):
@@ -87,18 +86,87 @@ def verify_identity(route, credentials):
     return {"account_id": result["Account"], "principal_arn": arn}
 
 
-def validate_request(request):
+def validate_request(request, *, paginated=False):
     service, operation = request["service"], request["operation"]
     region = request.get("region")
-    limit, max_pages = request["limit"], request["max_pages"]
-    if operation not in OPERATIONS.get(service, ()):
-        raise scope.Rejected("This AWS operation is not enabled in the Vault read policy.")
-    if ((region is not None and not scope.AWS_REGION.fullmatch(region))
-            or type(limit) is not int or not 1 <= limit <= 100
-            or type(max_pages) is not int or not 1 <= max_pages <= 10
+    if (not SERVICE.fullmatch(service) or not OPERATION.fullmatch(operation)
+            or (region is not None and not scope.AWS_REGION.fullmatch(region))
             or not isinstance(request["parameters"], dict)
             or "PaginationConfig" in request["parameters"]):
-        raise scope.Rejected("Choose a supported AWS read and valid query limits.")
+        raise scope.Rejected("Provide an AWS SDK service, operation, region, and parameter object.")
+    if paginated:
+        limit, max_pages = request["limit"], request["max_pages"]
+        if type(limit) is not int or limit < 1 or type(max_pages) is not int or max_pages < 1:
+            raise scope.Rejected("Pagination counts must be positive integers.")
+
+
+def sdk_operation(sdk, operation):
+    snake = operation.replace("-", "_")
+    methods = sdk.meta.method_to_api_mapping
+    method = snake if snake in methods else next(
+        (name for name, api in methods.items() if api == operation), None,
+    )
+    if method is None:
+        raise scope.Rejected("The installed AWS SDK does not recognize this operation for the selected service.")
+    return method, sdk.meta.service_model.operation_model(methods[method])
+
+
+def response_value(value, shape=None):
+    if shape is not None and getattr(shape, "metadata", {}).get("sensitive"):
+        return "[REDACTED]"
+    if isinstance(value, dict):
+        children = getattr(shape, "members", {})
+        map_value = getattr(shape, "value", None)
+        secure_parameter = value.get("Type") == "SecureString"
+        return {
+            key: (
+                "[REDACTED]" if (re.sub(r"[^a-z0-9]", "", key.lower()) in SECRET_FIELDS
+                                 or (secure_parameter and key == "Value"))
+                else response_value(item, children.get(key, map_value))
+            )
+            for key, item in value.items() if key != "ResponseMetadata"
+        }
+    if isinstance(value, list):
+        return [response_value(item, getattr(shape, "member", None)) for item in value]
+    if isinstance(value, StreamingBody):
+        try:
+            chunk = value.read(STREAM_BYTES + 1)
+            if len(chunk) > STREAM_BYTES:
+                return {"omitted": True, "reason": "Stream exceeds the inline response size.",
+                        "suggestion": "Use a byte range if supported by this AWS operation."}
+            return response_value(chunk)
+        finally:
+            value.close()
+    if isinstance(value, bytes):
+        return {"encoding": "base64", "data": base64.b64encode(value).decode()}
+    return value
+
+
+def execute(route, credentials, request, identity, remaining, *, paginated=False):
+    service, operation = request["service"], request["operation"]
+    region = request.get("region") or route["region"]
+    parameters = dict(request["parameters"])
+    try:
+        sdk = client(service, region, credentials)
+        method, model = sdk_operation(sdk, operation)
+        if service == "s3" and model.input_shape and "ExpectedBucketOwner" in model.input_shape.members:
+            parameters.setdefault("ExpectedBucketOwner", route["account_id"])
+        if not remaining():
+            raise scope.Rejected("Vault window expired before the AWS request.")
+        if paginated:
+            return read_pages(sdk, method, model.output_shape, parameters, request, identity, remaining)
+        result = getattr(sdk, method)(**parameters)
+        return {"identity": identity, "result": response_value(result, model.output_shape)}
+    except UnknownServiceError:
+        raise scope.Rejected("The installed AWS SDK does not recognize this service.") from None
+    except ParamValidationError:
+        raise scope.Rejected(f"AWS {operation} received invalid SDK parameters.") from None
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code", "")
+        code = code if re.fullmatch(r"[\w.-]{1,60}", code) else "AWS error"
+        raise scope.Rejected(f"AWS {operation} failed ({code}).") from None
+    except BotoCoreError:
+        raise scope.Rejected(f"AWS {operation} could not complete. Check the resource state before retrying a change.") from None
 
 
 def s3_version_pages(sdk, parameters, budget, remaining):
@@ -120,42 +188,22 @@ def s3_version_pages(sdk, parameters, budget, remaining):
             parameters.pop("VersionIdMarker", None)
 
 
-def read(route, credentials, request, identity, remaining):
-    service, operation = request["service"], request["operation"]
-    region = request.get("region") or route["region"]
-    parameters = dict(request["parameters"])
-    if service == "s3" and operation != "list_buckets":
-        parameters["ExpectedBucketOwner"] = route["account_id"]
-    try:
-        sdk = client(service, region, credentials)
-        if operation == "list_object_versions":
-            pages = s3_version_pages(sdk, parameters, request["limit"], remaining)
-        elif sdk.can_paginate(operation):
-            pages = sdk.get_paginator(operation).paginate(
-                **parameters, PaginationConfig={"MaxItems": request["limit"]},
-            )
-        else:
-            pages = iter([getattr(sdk, operation)(**parameters)])
-        rows = []
-        size = 0
-        truncated = False
-        for page in islice(pages, request["max_pages"]):
-            if not remaining():
-                raise scope.Rejected("Vault window expired.")
-            filtered = {key: value for key, value in page.items() if key != "ResponseMetadata"}
-            wire = json.dumps(filtered, default=str)
-            size += len(wire)
-            if size > 80_000:
-                # Fail explicitly instead of presenting a partial oversized result as complete.
-                raise scope.Rejected("AWS response is too large. Narrow the query.")
-            rows.append(json.loads(wire))
-            truncated = any(filtered.get(key) for key in ("NextToken", "nextToken", "Marker",
-                                                            "ContinuationToken", "IsTruncated"))
-        truncated = bool(truncated or getattr(pages, "resume_token", None))
-    except ClientError as error:
-        code = error.response.get("Error", {}).get("Code", "")
-        code = code if re.fullmatch(r"[\w.-]{1,60}", code) else "AWS error"
-        raise scope.Rejected(f"AWS {operation} failed ({code}).") from None
-    except BotoCoreError:
-        raise scope.Rejected(f"AWS {operation} could not complete.") from None
+def read_pages(sdk, method, output_shape, parameters, request, identity, remaining):
+    if request["service"] == "s3" and method == "list_object_versions":
+        pages = s3_version_pages(sdk, parameters, request["limit"], remaining)
+    elif sdk.can_paginate(method):
+        pages = sdk.get_paginator(method).paginate(
+            **parameters, PaginationConfig={"MaxItems": request["limit"]},
+        )
+    else:
+        pages = iter([getattr(sdk, method)(**parameters)])
+    rows = []
+    truncated = False
+    for page in islice(pages, request["max_pages"]):
+        rows.append(response_value(page, output_shape))
+        truncated = any(page.get(key) for key in ("NextToken", "nextToken", "NextMarker",
+                                                 "NextContinuationToken", "IsTruncated"))
+        if not remaining():
+            break
+    truncated = bool(truncated or getattr(pages, "resume_token", None))
     return {"identity": identity, "pages": rows, "truncated": truncated}

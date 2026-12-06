@@ -21,7 +21,8 @@ SAFE_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,87}\Z")
 ROLE = re.compile(r"arn:aws(?:-[a-z]+)*:iam::(\d{12}):role/[\w+=,.@/-]+\Z")
 MFA = re.compile(r"arn:aws(?:-[a-z]+)*:iam::\d{12}:mfa/[\w+=,.@/-]+\Z")
 AWS_REGION = re.compile(r"[a-z]{2}(?:-[a-z]+)+-\d\Z")
-FRAME_LIMIT = 8192
+FRAME_LIMIT = 1024 * 1024
+RESPONSE_LIMIT = 8 * 1024 * 1024
 FOLDERS = {"aws": ("Work/AWS", "Personal/AWS"), "ssh": ("Work/SSH", "Personal/SSH")}
 
 
@@ -108,7 +109,7 @@ def frame(conn):
 
 
 def send(conn, value):
-    conn.sendall(json.dumps(value, separators=(",", ":")).encode() + b"\n")
+    conn.sendall(json.dumps(value, separators=(",", ":"), default=str).encode() + b"\n")
 
 
 def aws_profiles(path):

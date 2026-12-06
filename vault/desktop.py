@@ -435,15 +435,15 @@ class DesktopScope(scope.Scope):
             raise scope.Rejected("Vault window expired.")
         return route, credentials, identity
 
-    def aws_read(self, request):
+    def aws_call(self, request, *, paginated=False):
         environment = request["environment"]
         if self.fixture:
             if environment not in self.approved_aws:
                 raise scope.Rejected("Select an exact AWS environment shown by Vault search.")
             return {"ok": True, "fixture": True, "environment": environment, "result": {"buckets": []}}
-        aws_read.validate_request(request)
+        aws_read.validate_request(request, paginated=paginated)
         route, credentials, identity = self.bind_aws(environment)
-        return aws_read.read(route, credentials, request, identity, self.remaining)
+        return aws_read.execute(route, credentials, request, identity, self.remaining, paginated=paginated)
 
     def ssh_status(self, host, unit):
         if host not in self.approved_ssh or not UNIT.fullmatch(unit):
@@ -489,14 +489,19 @@ class DesktopScope(scope.Scope):
                     self.close()
                 return {"unlocked": False, "remaining_seconds": 0}
             if self.instance != root or not self.remaining():
-                if op in {"find", "aws-read", "aws-identity", "ssh-status"}:
+                if op in {"find", "aws-call", "aws-read", "aws-identity", "ssh-status"}:
                     return {"unlocked": False, "approval_required": True,
                             **self.approval_options(root)}
                 raise scope.Rejected("Vault is locked. Request approval once for this instance.")
             if op == "find":
                 return self.find(message["kind"], message["query"])
-            if op == "aws-read":
-                result = self.aws_read(message["request"])
+            if op in {"aws-call", "aws-read"}:
+                result = self.aws_call(message["request"], paginated=op == "aws-read")
+                if not self.remaining():
+                    # Preserve the outcome of an AWS request that already ran.
+                    self.close()
+                    result["vault_window_expired"] = True
+                return result
             elif op == "aws-identity" and not self.fixture:
                 _, _, result = self.bind_aws(message["environment"])
             elif op == "ssh-status":

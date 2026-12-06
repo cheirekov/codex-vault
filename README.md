@@ -1,6 +1,6 @@
 # Codex Vault
 
-Codex Vault uses a self-hosted Vaultwarden account for AWS reads and SSH
+Codex Vault uses a self-hosted Vaultwarden account for AWS operations and SSH
 service status in Linux Codex Desktop and CLI. It uses the official Bitwarden CLI.
 Approve a 30-, 60-, or 90-minute window with a FIDO2 security key in the
 Desktop browser or a master password and authenticator code in your own
@@ -154,16 +154,32 @@ the connected account.
   systemd unit. Existing proxy/jump targets and keys that require a
   passphrase use their existing interactive workflow.
 
-Codex can resolve names, check the AWS account and principal, run
-supported S3, RDS and ECS reads, and check SSH service status. The
-[supported AWS requests](vault/aws_read.py) are listed in code. The
-broker verifies the caller with AWS STS and requires the expected
-account as bucket owner for supported bucket-specific calls.
-S3 reads include version listing, Inventory configuration discovery,
-and Object Lock configuration. A version listing counts delete markers
-and versions toward the requested limit and returns native S3 cursors
-for resuming. Use `KeyMarker` and `VersionIdMarker` from the last page
-when the response is truncated.
+## AWS scope and operator approval
+
+`vault_aws_call` executes one operation exposed by the installed AWS SDK
+with the selected profile's IAM permissions. Supply the service, SDK or
+AWS API operation name, region and JSON parameters. The broker verifies
+the account and principal with AWS STS and uses the selected account as
+the default expected S3 bucket owner where the operation accepts that
+parameter. It applies the existing per-instance Vault window.
+
+Codex and its subagents perform reads within the operator's requested
+scope. Before a change or an operation with other side effects, they
+present the exact operation, target account, region, resources and
+effect, then wait for explicit operator approval. One approval can cover
+a concrete multi-step plan. The broker does not enforce this workflow or
+classify the AWS operations. An unlocked caller that can use the broker
+can exercise the selected profile's IAM permissions. Treat a profile
+with administrator access accordingly.
+
+Responses keep native cursors for pagination. The compatibility tool
+`vault_aws_read` can still paginate reads. For S3 versions, keep both
+`KeyMarker` and `VersionIdMarker` from the last truncated page. Auth
+material marked sensitive by the SDK and known credential fields are
+redacted from responses. Streamed payloads that exceed the inline
+response size require a narrower request, such as a byte range where
+supported. After a response or transport error on a change request,
+verify the resource state before retrying.
 
 ## Optional phone approval
 

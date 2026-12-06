@@ -1,7 +1,7 @@
 {
   "name": "codex-vault",
-  "version": "0.2.3",
-  "description": "Use a self-hosted Vaultwarden account for approved AWS reads and SSH service checks in Linux Codex Desktop and CLI.",
+  "version": "0.3.0",
+  "description": "Use a self-hosted Vaultwarden account for AWS operations and SSH service checks in Linux Codex Desktop and CLI.",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {

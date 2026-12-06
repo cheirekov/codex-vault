@@ -3,7 +3,7 @@ let
   python = python3.withPackages (ps: [ ps.mcp ps.boto3 ps.cryptography ps.fido2 ]);
   src = lib.sourceFilesBySuffices ../vault [ ".py" ".js" ".html" ".css" ];
 in
-runCommand "codex-vault-0.2.3" {
+runCommand "codex-vault-0.3.0" {
   nativeBuildInputs = [ makeWrapper ];
   passthru.python = python;
 } ''

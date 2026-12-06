@@ -88,8 +88,8 @@ class DesktopWindowTests(unittest.TestCase):
             self.assertFalse(self.call(os.getpid(), "terminal-lock")["unlocked"])
 
     def test_locked_codex_task_returns_the_approval_link_before_access(self):
-        with patch.object(self.desktop, "aws_read", side_effect=AssertionError("AWS read while locked")):
-            request = self.call(1001, "aws-read", request={"environment": "example-dev"})
+        with patch.object(self.desktop, "aws_call", side_effect=AssertionError("AWS call while locked")):
+            request = self.call(1001, "aws-call", request={"environment": "example-dev"})
         self.assertTrue(request["approval_required"])
         self.assertFalse(request["unlocked"])
         self.assertEqual(request["url"], self.call(1002, "request-approval")["url"])

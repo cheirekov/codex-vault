@@ -3,9 +3,11 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from botocore.session import Session
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -94,37 +96,72 @@ class AwsReadTests(unittest.TestCase):
                 with self.assertRaisesRegex(scope.Rejected, "differs"):
                     aws_read.verify_identity(self.route, {})
 
-    def test_desktop_rejects_write_before_requesting_credentials(self):
+    def test_desktop_uses_the_same_aws_path_for_any_sdk_operation(self):
         desktop = DesktopScope(Path("."), "fake-bw", Path("."), fixture=True)
         desktop.fixture = False
-        desktop.bind_aws = Mock(side_effect=AssertionError("attempted credential access"))
-        with self.assertRaisesRegex(scope.Rejected, "not enabled in the Vault read policy"):
-            desktop.aws_read({**self.request, "operation": "put_bucket_lifecycle_configuration"})
-        desktop.bind_aws.assert_not_called()
+        identity = {"account_id": self.route["account_id"]}
+        desktop.bind_aws = Mock(return_value=(self.route, {}, identity))
+        request = {**self.request, "operation": "put_bucket_lifecycle_configuration"}
+        with patch("vault.aws_read.execute", return_value={"result": {}}) as execute:
+            self.assertEqual(desktop.aws_call(request), {"result": {}})
+            execute.assert_called_once_with(self.route, {}, request, identity, desktop.remaining, paginated=False)
+
+    def mock_sdk(self, client, service, api, method):
+        sdk = client.return_value
+        sdk.meta = SimpleNamespace(method_to_api_mapping={method: api},
+                                   service_model=Session().get_service_model(service))
+        return sdk
 
     def test_s3_request_is_bound_to_account_and_metadata_is_removed(self):
         with patch("vault.aws_read.client") as client:
-            sdk = client.return_value
+            sdk = self.mock_sdk(client, "s3", "GetBucketLifecycleConfiguration", "get_bucket_lifecycle_configuration")
             sdk.can_paginate.return_value = False
             operation = sdk.get_bucket_lifecycle_configuration
             operation.return_value = {"Rules": [], "ResponseMetadata": {"RequestId": "fixture"}}
-            result = aws_read.read(self.route, {}, self.request, {"account_id": self.route["account_id"]}, lambda: 10)
+            result = aws_read.execute(self.route, {}, self.request, {"account_id": self.route["account_id"]},
+                                      lambda: 10, paginated=True)
             operation.assert_called_once_with(Bucket="synthetic-bucket", ExpectedBucketOwner="123456789012")
             self.assertEqual(result["pages"], [{"Rules": []}])
+
+    def test_general_tool_resolves_aws_sdk_methods_and_redacts_credentials(self):
+        request = {**self.request, "service": "sts", "operation": "GetSessionToken", "parameters": {}}
+        with patch("vault.aws_read.client") as client:
+            sdk = self.mock_sdk(client, "sts", "GetSessionToken", "get_session_token")
+            sdk.get_session_token.return_value = {"Credentials": {"SessionToken": "token fixture"},
+                                                   "ResponseMetadata": {"RequestId": "fixture"}}
+            result = aws_read.execute(self.route, {}, request, {}, lambda: 10)
+            self.assertNotIn("token fixture", json.dumps(result))
+            self.assertIn("[REDACTED]", json.dumps(result["result"]["Credentials"]))
+            sdk.get_session_token.assert_called_once_with()
+            with self.assertRaisesRegex(scope.Rejected, "does not recognize"):
+                aws_read.execute(self.route, {}, {**request, "operation": "close"}, {}, lambda: 10)
+            sdk.close.assert_not_called()
+
+    def test_general_tool_runs_an_operation_absent_from_the_previous_policy(self):
+        request = {**self.request, "operation": "get-bucket-location"}
+        with patch("vault.aws_read.client") as client:
+            sdk = self.mock_sdk(client, "s3", "GetBucketLocation", "get_bucket_location")
+            sdk.get_bucket_location.return_value = {"LocationConstraint": "eu-west-3"}
+            result = aws_read.execute(self.route, {}, request, {}, lambda: 10)
+            self.assertEqual(result["result"], {"LocationConstraint": "eu-west-3"})
+            sdk.get_bucket_location.assert_called_once_with(
+                Bucket="synthetic-bucket", ExpectedBucketOwner="123456789012",
+            )
 
     def test_s3_version_paging_counts_delete_markers_and_preserves_service_cursors(self):
         request = {**self.request, "operation": "list_object_versions",
                    "limit": 3, "parameters": {"Bucket": "synthetic-bucket", "MaxKeys": 2}}
-        aws_read.validate_request(request)
+        aws_read.validate_request(request, paginated=True)
         with patch("vault.aws_read.client") as client:
-            operation = client.return_value.list_object_versions
+            sdk = self.mock_sdk(client, "s3", "ListObjectVersions", "list_object_versions")
+            operation = sdk.list_object_versions
             operation.side_effect = [
                 {"Versions": [{"Key": "a"}], "DeleteMarkers": [{"Key": "b"}],
                  "IsTruncated": True, "NextKeyMarker": "b", "NextVersionIdMarker": "first"},
                 {"DeleteMarkers": [{"Key": "c"}], "IsTruncated": True,
                  "NextKeyMarker": "c", "NextVersionIdMarker": "second"},
             ]
-            result = aws_read.read(self.route, {}, request, {}, lambda: 10)
+            result = aws_read.execute(self.route, {}, request, {}, lambda: 10, paginated=True)
             self.assertEqual(operation.call_count, 2)
             self.assertEqual(operation.call_args_list[0].kwargs,
                              {"Bucket": "synthetic-bucket", "ExpectedBucketOwner": "123456789012", "MaxKeys": 2})
