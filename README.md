@@ -159,6 +159,11 @@ supported S3, RDS and ECS reads, and check SSH service status. The
 [supported AWS requests](vault/aws_read.py) are listed in code. The
 broker verifies the caller with AWS STS and requires the expected
 account as bucket owner for supported bucket-specific calls.
+S3 reads include version listing, Inventory configuration discovery,
+and Object Lock configuration. A version listing counts delete markers
+and versions toward the requested limit and returns native S3 cursors
+for resuming. Use `KeyMarker` and `VersionIdMarker` from the last page
+when the response is truncated.
 
 ## Optional phone approval
 

@@ -17,7 +17,8 @@ PRINCIPAL = re.compile(r"arn:(aws(?:-[a-z]+)*):iam::([0-9]{12}):(role|user)/([\w
 OPERATIONS = {
     "s3": {"list_buckets", "head_bucket", "get_bucket_lifecycle_configuration",
            "get_bucket_versioning", "get_bucket_encryption", "get_public_access_block",
-           "get_bucket_replication"},
+           "get_bucket_replication", "get_object_lock_configuration",
+           "list_bucket_inventory_configurations", "list_object_versions"},
     "rds": {"describe_db_instances", "describe_db_clusters", "describe_db_snapshots",
             "describe_db_cluster_snapshots", "describe_db_instance_automated_backups"},
     "ecs": {"list_clusters", "describe_clusters", "list_services", "list_tasks"},
@@ -90,13 +91,33 @@ def validate_request(request):
     service, operation = request["service"], request["operation"]
     region = request.get("region")
     limit, max_pages = request["limit"], request["max_pages"]
-    if (operation not in OPERATIONS.get(service, ())
-            or (region is not None and not scope.AWS_REGION.fullmatch(region))
+    if operation not in OPERATIONS.get(service, ()):
+        raise scope.Rejected("This AWS operation is not enabled in the Vault read policy.")
+    if ((region is not None and not scope.AWS_REGION.fullmatch(region))
             or type(limit) is not int or not 1 <= limit <= 100
             or type(max_pages) is not int or not 1 <= max_pages <= 10
             or not isinstance(request["parameters"], dict)
             or "PaginationConfig" in request["parameters"]):
         raise scope.Rejected("Choose a supported AWS read and valid query limits.")
+
+
+def s3_version_pages(sdk, parameters, budget, remaining):
+    # S3 counts versions, delete markers, and common prefixes against MaxKeys.
+    # Keep both native cursors so the caller can resume at the exact boundary.
+    page_size = parameters.pop("MaxKeys", budget)
+    if type(page_size) is not int or not 1 <= page_size <= 1000:
+        raise scope.Rejected("MaxKeys must be an integer from 1 to 1000.")
+    while budget > 0 and remaining():
+        page = sdk.list_object_versions(**parameters, MaxKeys=min(page_size, budget))
+        yield page
+        if not page.get("IsTruncated"):
+            return
+        budget -= sum(len(page.get(field, ())) for field in ("Versions", "DeleteMarkers", "CommonPrefixes"))
+        parameters["KeyMarker"] = page["NextKeyMarker"]
+        if version := page.get("NextVersionIdMarker"):
+            parameters["VersionIdMarker"] = version
+        else:
+            parameters.pop("VersionIdMarker", None)
 
 
 def read(route, credentials, request, identity, remaining):
@@ -107,7 +128,9 @@ def read(route, credentials, request, identity, remaining):
         parameters["ExpectedBucketOwner"] = route["account_id"]
     try:
         sdk = client(service, region, credentials)
-        if sdk.can_paginate(operation):
+        if operation == "list_object_versions":
+            pages = s3_version_pages(sdk, parameters, request["limit"], remaining)
+        elif sdk.can_paginate(operation):
             pages = sdk.get_paginator(operation).paginate(
                 **parameters, PaginationConfig={"MaxItems": request["limit"]},
             )

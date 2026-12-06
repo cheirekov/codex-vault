@@ -98,7 +98,7 @@ class AwsReadTests(unittest.TestCase):
         desktop = DesktopScope(Path("."), "fake-bw", Path("."), fixture=True)
         desktop.fixture = False
         desktop.bind_aws = Mock(side_effect=AssertionError("attempted credential access"))
-        with self.assertRaisesRegex(scope.Rejected, "supported AWS read"):
+        with self.assertRaisesRegex(scope.Rejected, "not enabled in the Vault read policy"):
             desktop.aws_read({**self.request, "operation": "put_bucket_lifecycle_configuration"})
         desktop.bind_aws.assert_not_called()
 
@@ -111,6 +111,28 @@ class AwsReadTests(unittest.TestCase):
             result = aws_read.read(self.route, {}, self.request, {"account_id": self.route["account_id"]}, lambda: 10)
             operation.assert_called_once_with(Bucket="synthetic-bucket", ExpectedBucketOwner="123456789012")
             self.assertEqual(result["pages"], [{"Rules": []}])
+
+    def test_s3_version_paging_counts_delete_markers_and_preserves_service_cursors(self):
+        request = {**self.request, "operation": "list_object_versions",
+                   "limit": 3, "parameters": {"Bucket": "synthetic-bucket", "MaxKeys": 2}}
+        aws_read.validate_request(request)
+        with patch("vault.aws_read.client") as client:
+            operation = client.return_value.list_object_versions
+            operation.side_effect = [
+                {"Versions": [{"Key": "a"}], "DeleteMarkers": [{"Key": "b"}],
+                 "IsTruncated": True, "NextKeyMarker": "b", "NextVersionIdMarker": "first"},
+                {"DeleteMarkers": [{"Key": "c"}], "IsTruncated": True,
+                 "NextKeyMarker": "c", "NextVersionIdMarker": "second"},
+            ]
+            result = aws_read.read(self.route, {}, request, {}, lambda: 10)
+            self.assertEqual(operation.call_count, 2)
+            self.assertEqual(operation.call_args_list[0].kwargs,
+                             {"Bucket": "synthetic-bucket", "ExpectedBucketOwner": "123456789012", "MaxKeys": 2})
+            self.assertEqual(operation.call_args_list[1].kwargs,
+                             {"Bucket": "synthetic-bucket", "ExpectedBucketOwner": "123456789012", "MaxKeys": 1,
+                              "KeyMarker": "b", "VersionIdMarker": "first"})
+            self.assertTrue(result["truncated"])
+            self.assertEqual(result["pages"][-1]["NextVersionIdMarker"], "second")
 
 
 class SshTargetTests(unittest.TestCase):
