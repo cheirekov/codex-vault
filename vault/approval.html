@@ -15,16 +15,6 @@
       <label for="minutes">Access duration</label>
       <select id="minutes"></select>
     </div>
-    <div id="method-picker" hidden>
-      <label for="method">Approval method</label>
-      <select id="method"></select>
-    </div>
-    <div id="authenticator-fields" hidden>
-      <label for="password">Vault master password</label>
-      <input id="password" type="password" autocomplete="off" maxlength="1024">
-      <label for="code">Authenticator code</label>
-      <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6">
-    </div>
     <button id="approve" type="button" disabled>Approve with security key</button>
     <p id="status" role="status"></p>
   </main>

@@ -19,7 +19,7 @@ import threading
 from urllib.parse import urlsplit
 import warnings
 
-from . import aws_read, scope, totp
+from . import aws_read, scope
 from .aws_session import AwsSession
 from .desktop_auth import (
     DEFAULT_MINUTES, ORIGIN, WINDOW_MINUTES, Approval, serve,
@@ -266,6 +266,7 @@ class DesktopScope(scope.Scope):
         self.policy = policy
         self.registry = [] if fixture else aws_read.load_registry(home / "aws.json")
         self.instance = None
+        self.approval = None
         self.mobile_approval = None
 
     def owner(self, pid, *, operator):
@@ -480,16 +481,17 @@ class DesktopScope(scope.Scope):
                 return {"mode": "fixture" if self.fixture else self.mode_name, "unlocked": self.instance == root and bool(self.remaining()),
                         "remaining_seconds": self.remaining() if self.instance == root else 0}
             if op in {"request-approval", "terminal-approval"}:
-                return self.approval_links(root)
+                return self.approval_options(root)
             if op in {"lock", "terminal-lock"}:
-                self.approval.cancel(root)
+                if self.approval is not None:
+                    self.approval.cancel(root)
                 if self.instance == root:
                     self.close()
                 return {"unlocked": False, "remaining_seconds": 0}
             if self.instance != root or not self.remaining():
                 if op in {"find", "aws-read", "aws-identity", "ssh-status"}:
                     return {"unlocked": False, "approval_required": True,
-                            **self.approval_links(root)}
+                            **self.approval_options(root)}
                 raise scope.Rejected("Vault is locked. Request approval once for this instance.")
             if op == "find":
                 return self.find(message["kind"], message["query"])
@@ -506,7 +508,7 @@ class DesktopScope(scope.Scope):
                 raise scope.Rejected("Vault window expired.")
             return result
 
-    def approval_links(self, root):
+    def approval_options(self, root):
         url = self.approval.request({"root": root, "label": self.instance_label})
         links = {"url": url}
         if self.mobile_approval is not None:
@@ -535,17 +537,15 @@ class DesktopHandler(socketserver.BaseRequestHandler):
 
 
 def desktop_serve(args, home):
+    key = home / "security-key.json"
+    if not key.is_file():
+        raise scope.Rejected("Enroll an external security key before starting the Desktop broker.")
     path = endpoint()
     path.parent.mkdir(mode=0o700, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="vd-", dir=path.parent) as runtime:
         desktop = DesktopScope(runtime, args.bw, home, fixture=args.fixture)
         context = b"fixture" if args.fixture else envelope_context(desktop.policy)
-        key = home / "security-key.json"
-        authenticator = totp.Authenticator(home, context)
-        if not (key.is_file() or authenticator.available()):
-            raise scope.Rejected("Enroll a security key or authenticator before starting the Desktop broker.")
-        desktop.approval = Approval(key if key.is_file() else None, context=context, unlock=desktop.open,
-                                    authenticator=authenticator)
+        desktop.approval = Approval(key, context=context, unlock=desktop.open)
         http = serve(desktop.approval)
         mobile_http = None
         mobile_key = home / "mobile-security-key.json"
@@ -566,14 +566,11 @@ def desktop_serve(args, home):
                 try:
                     while not stop.is_set():
                         if (mobile_http is None and next_mobile_attempt <= scope.boot_time()
-                                and (mobile_key.is_file() or (
-                                    authenticator.available() and (home / "mobile.json").is_file()
-                                ))):
+                                and mobile_key.is_file()):
                             try:
                                 origin, transport = mobile_config(home)
-                                mobile = Approval(mobile_key if mobile_key.is_file() else None, origin=origin,
-                                                  shared=desktop.approval, context=context, unlock=desktop.open,
-                                                  authenticator=authenticator)
+                                mobile = Approval(mobile_key, origin=origin, shared=desktop.approval,
+                                                  context=context, unlock=desktop.open)
                                 mobile_http = serve(mobile, **transport)
                                 desktop.mobile_approval = mobile
                             except (scope.Rejected, OSError, ValueError):

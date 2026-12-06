@@ -3,7 +3,7 @@ let
   python = python3.withPackages (ps: [ ps.mcp ps.boto3 ps.cryptography ps.fido2 ]);
   src = lib.sourceFilesBySuffices ../vault [ ".py" ".js" ".html" ".css" ];
 in
-runCommand "codex-vault-0.2.0" {
+runCommand "codex-vault-0.2.1" {
   nativeBuildInputs = [ makeWrapper ];
   passthru.python = python;
 } ''
@@ -12,6 +12,7 @@ runCommand "codex-vault-0.2.0" {
   cp ${./codex-vault.service} "$out/share/systemd/user/codex-vault.service"
   makeWrapper ${python}/bin/python3 "$out/bin/codex-vault" \
     --set PYTHONPATH "$out/lib" \
+    --set CODEX_VAULT_COMMAND "$out/bin/codex-vault" \
     --prefix PATH : ${lib.makeBinPath [ bitwarden-cli bubblewrap openssh qrencode ]} \
     --add-flags "-m vault.cli"
 ''

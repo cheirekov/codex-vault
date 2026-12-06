@@ -1,4 +1,4 @@
-"""Desktop tools expose status, approval URLs, and bounded operational results."""
+"""Expose scoped Vault status, operator instructions, and operational results."""
 
 import json
 import os
@@ -33,19 +33,19 @@ def call(op, **fields):
 
 @mcp.tool()
 def vault_status() -> dict:
-    """Check the Vault window for this Codex instance. If locked, call vault_request_approval and show the link in chat."""
+    """Check the Vault window. If locked, call vault_request_approval and relay the returned instructions."""
     return call("status")
 
 
 @mcp.tool()
 def vault_request_approval() -> dict:
-    """Get browser approval links for this Codex instance. Show the applicable link in chat."""
+    """Relay the broker's approval URL or unlock_command. The operator runs the command in their own terminal on unlock_host."""
     return call("request-approval")
 
 
 @mcp.tool()
 def vault_find(kind: str, query: str) -> dict:
-    """Find AWS environments or SSH hosts. If approval_required, show the appropriate approval link in chat and retry after approval."""
+    """Find AWS environments or SSH hosts. If approval_required, relay the returned URL or operator unlock command."""
     return call("find", kind=kind, query=query)
 
 
@@ -59,7 +59,7 @@ def vault_aws_identity(environment: str) -> dict:
 def vault_aws_read(environment: str, service: str, operation: str,
                    parameters: dict | None = None, region: str | None = None,
                    limit: int = 100, max_pages: int = 10) -> dict:
-    """Run an identity-verified AWS read. If approval_required, show the appropriate approval link in chat and resume after approval."""
+    """Run an identity-verified AWS read. If approval_required, relay the broker's instructions and resume after approval."""
     request = {"environment": environment, "service": service, "operation": operation,
                "parameters": parameters or {}, "limit": limit, "max_pages": max_pages}
     if region:

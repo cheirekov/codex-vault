@@ -43,7 +43,7 @@ def encode_options(value):
 
 class Approval:
     def __init__(self, path, *, origin=ORIGIN, shared=None,
-                 enroll_password=None, context=b"", unlock: Callable | None = None, authenticator=None):
+                 enroll_password=None, context=b"", unlock: Callable | None = None):
         self.path = path
         self.aad = AAD + context
         self.origin = origin
@@ -51,7 +51,6 @@ class Approval:
         self.host = address.netloc
         self.mobile = address.scheme == "https"
         self.unlock = unlock
-        self.authenticator = authenticator
         self.password = enroll_password
         self.lock = shared.lock if shared is not None else threading.Lock()
         self.requests = shared.requests if shared is not None else {}
@@ -178,18 +177,13 @@ class Approval:
                 if pending["status"] != "pending":
                     return {"status": pending["status"]}
                 return {"status": "pending", "instance": pending["instance"]["label"],
-                        "minutes": DEFAULT_MINUTES, "choices": WINDOW_MINUTES, "mobile": self.mobile,
-                        "security_key": self.path is not None,
-                        "authenticator": bool(self.authenticator and self.authenticator.available())}
+                        "minutes": DEFAULT_MINUTES, "choices": WINDOW_MINUTES, "mobile": self.mobile}
             if pending["status"] != "pending":
                 raise Rejected("This approval has already been used.")
-            if action in {"/approve/start", "/approve/totp"}:
+            if action == "/approve/start":
                 minutes = data.get("minutes", DEFAULT_MINUTES)
                 if type(minutes) is not int or minutes not in WINDOW_MINUTES:
                     raise Rejected("Choose a supported Vault window.")
-            if action == "/approve/start":
-                if self.path is None:
-                    raise Rejected("A security key is unavailable on this approval address.")
                 record = self.record()
                 if record["version"] != 1:
                     raise Rejected("Unsupported Vault enrollment.")
@@ -197,27 +191,19 @@ class Approval:
                 options, state = self.assertion(credential, record["salt"])
                 pending["state"] = (self.origin, minutes, state)
                 return options
-            use_totp = action == "/approve/totp"
-            if use_totp:
-                if not self.authenticator or not self.authenticator.available():
-                    raise Rejected("An authenticator has not been enrolled on this host.")
-            else:
-                challenge = pending.get("state")
-                if action != "/approve/finish" or not challenge or challenge[0] != self.origin:
-                    raise Rejected("Start a fresh approval from Codex.")
-                _, minutes, state = challenge
+            challenge = pending.get("state")
+            if action != "/approve/finish" or not challenge or challenge[0] != self.origin:
+                raise Rejected("Start a fresh approval from Codex.")
+            _, minutes, state = challenge
             pending["status"] = "processing"
-            pending.pop("state", None)
+            del pending["state"]
         # Consume the challenge before unlocking. Keep only a short-lived result for the browser.
         status = "failed"
         try:
-            if use_totp:
-                password = self.authenticator.verify(data.get("password"), data.get("code"))
-            else:
-                record = self.record()
-                credential = AttestedCredentialData(websafe_decode(record["credential"]))
-                cipher = self.verify(state, credential, data["credential"])
-                password = cipher.decrypt(websafe_decode(record["nonce"]), websafe_decode(record["sealed"]), self.aad)
+            record = self.record()
+            credential = AttestedCredentialData(websafe_decode(record["credential"]))
+            cipher = self.verify(state, credential, data["credential"])
+            password = cipher.decrypt(websafe_decode(record["nonce"]), websafe_decode(record["sealed"]), self.aad)
             self.unlock({**pending["instance"], "minutes": minutes, "cancelled": pending["cancelled"]}, password)
             status = "approved"
             return {"status": status}
@@ -306,20 +292,14 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(status, json.dumps(response).encode(), "application/json")
 
 
-def serve(approval, *, bind="127.0.0.1", networks=(), certificate=None, private_key=None, port=None):
-    if port is not None and (approval.mobile or bind != "127.0.0.1"):
-        raise ValueError("A custom port requires the loopback approval listener.")
+def serve(approval, *, bind="127.0.0.1", networks=(), certificate=None, private_key=None):
     tls = None
     if approval.mobile:
         if not networks or not certificate or not private_key:
             raise ValueError("Mobile approval requires TLS and a network allowlist.")
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(certificate, private_key)
-    listen_port = (urlsplit(approval.origin).port or 443) if port is None else port
-    server = ApprovalServer((bind, listen_port), Handler)
-    if port is not None:
-        approval.host = f"localhost:{server.server_port}"
-        approval.origin = f"http://{approval.host}"
+    server = ApprovalServer((bind, urlsplit(approval.origin).port or 443), Handler)
     server.approval = approval
     server.tls = tls
     server.networks = networks

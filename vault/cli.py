@@ -5,6 +5,7 @@ import subprocess
 import sys
 
 from . import desktop, scope, setup
+from .desktop_auth import DEFAULT_MINUTES, WINDOW_MINUTES
 
 
 def main():
@@ -16,10 +17,11 @@ def main():
     configure.add_argument("--totp", action="store_true", help="Enroll an authenticator on this host.")
     commands.add_parser("enroll-totp", help="Add master-password and TOTP approval on this host.")
     run = commands.add_parser("run", help="Start an isolated Vault-enabled Codex CLI instance.")
-    run.add_argument("--approval-port", type=int, default=0, help="Use a fixed loopback port for SSH forwarding.")
-    run.add_argument("--mobile", action="store_true", help="Enable the configured private HTTPS listener.")
     run.add_argument("--fixture", action="store_true", help="Use synthetic data and separate enrollment.")
     run.add_argument("codex_args", nargs=argparse.REMAINDER, metavar="-- codex")
+    unlock = commands.add_parser("unlock", help="Approve one running CLI instance from your terminal.")
+    unlock.add_argument("--session", required=True, help="Session ID shown by Codex.")
+    unlock.add_argument("--minutes", type=int, choices=WINDOW_MINUTES, default=DEFAULT_MINUTES)
     enroll = commands.add_parser("desktop-enroll", help="Enroll a desktop security key or optional mobile passkey.")
     enroll.add_argument("--mobile", action="store_true", help="Use the configured private HTTPS listener.")
     enroll.add_argument("--fixture", action="store_true", help="Use synthetic data and separate enrollment.")
@@ -45,6 +47,10 @@ def main():
             from .cli_session import run as run_session
             desktop.block_dumps()
             return run_session(args)
+        if args.command == "unlock":
+            from .cli_session import unlock as unlock_session
+            desktop.block_dumps()
+            return unlock_session(args)
         return desktop.main(args)
     except scope.Rejected as error:
         print(error, file=sys.stderr)

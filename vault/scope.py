@@ -65,13 +65,25 @@ def boot_time():
     return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
+def process_fields(pid):
+    # The comm field can contain both spaces and parentheses.
+    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+
+
 def process(pid):
     try:
-        # The comm field can contain both spaces and parentheses.
-        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        fields = process_fields(pid)
         return int(fields[1]), int(fields[19])
     except (OSError, ValueError, IndexError):
         return None
+
+
+def foreground_terminal(pid):
+    try:
+        fields = process_fields(pid)
+        return int(fields[4]) != 0 and int(fields[2]) == int(fields[5])
+    except (OSError, ValueError, IndexError):
+        return False
 
 
 def descendant(pid, root):

@@ -1,15 +1,16 @@
 import json
 import os
 from pathlib import Path
+import pty
 import selectors
+import shlex
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 
 from vault import scope, totp
 
@@ -17,20 +18,29 @@ from vault import scope, totp
 CLIENT = '''
 import json, os, socket, sys
 
-def call(op):
+def call(op, require_ok=True, **fields):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.connect(os.environ["CODEX_VAULT_CLI_SOCKET"])
-        conn.sendall(json.dumps({"op": op}).encode() + b"\\n")
+        conn.sendall(json.dumps({"op": op, **fields}).encode() + b"\\n")
         with conn.makefile("rb") as reply:
             result = json.load(reply)
+    if not require_ok:
+        return result
     assert result["ok"], "authorized subprocess was refused"
     return result["result"]
 
 print(json.dumps({"status": call("status"), "approval": call("request-approval")}), flush=True)
 for line in sys.stdin:
-    if line.strip() == "exit":
+    operation = line.strip()
+    if operation == "exit":
         break
-    print(json.dumps(call(line.strip())), flush=True)
+    if operation == "find":
+        result = call("find", kind="aws", query="example-dev")
+    elif operation == "operator":
+        result = call("terminal-unlock-info", require_ok=False)
+    else:
+        result = call(operation)
+    print(json.dumps(result), flush=True)
 '''
 
 
@@ -42,12 +52,44 @@ def receive(process):
         return json.loads(process.stdout.readline())
 
 
-def post(link, route, **fields):
-    url, ticket = link.split("/approve#", 1)
-    request = Request(url + route, data=json.dumps({"ticket": ticket, **fields}).encode(),
-                      headers={"Content-Type": "application/json", "Origin": url})
-    with urlopen(request, timeout=8) as response:
-        return json.load(response)["result"]
+def terminal_unlock(command, env, password, code):
+    child, master = pty.fork()
+    if child == 0:
+        os.execve(sys.executable, [sys.executable, "-m", "vault.cli", *command], env)
+    output = bytearray()
+    sent = 0
+    status = None
+    prompts = ((b"Vault master password: ", password.encode()),
+               (b"Authenticator code: ", code.encode()))
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(master, selectors.EVENT_READ)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and selector.select(deadline - time.monotonic()):
+                try:
+                    fragment = os.read(master, 2048)
+                except OSError:
+                    break
+                if not fragment:
+                    break
+                output.extend(fragment)
+                if sent < len(prompts) and prompts[sent][0] in output:
+                    os.write(master, prompts[sent][1] + b"\n")
+                    sent += 1
+        if sent != len(prompts):
+            raise AssertionError(f"Terminal unlock prompts missing: {output!r}")
+        if time.monotonic() >= deadline:
+            raise AssertionError("Terminal unlock did not exit")
+        _, status = os.waitpid(child, 0)
+        return os.waitstatus_to_exitcode(status), bytes(output)
+    finally:
+        os.close(master)
+        if status is None:
+            try:
+                os.kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.waitpid(child, 0)
 
 
 class CliApprovalTests(unittest.TestCase):
@@ -75,31 +117,45 @@ class CliApprovalTests(unittest.TestCase):
                 start_one, start_two = map(receive, processes)
                 self.assertFalse(start_one["status"]["unlocked"])
                 self.assertFalse(start_two["status"]["unlocked"])
-                first_link = start_one["approval"]["url"]
-                second_link = start_two["approval"]["url"]
-                self.assertNotEqual(first_link.split("/approve")[0], second_link.split("/approve")[0])
-                self.assertRegex(first_link, r"^http://localhost:[0-9]+/approve#")
-                details = post(first_link, "/approve/details")
-                self.assertEqual(details["choices"], [30, 60, 90])
-                self.assertFalse(details["security_key"])
-                self.assertTrue(details["authenticator"])
+                first_command = shlex.split(start_one["approval"]["unlock_command"])[1:]
+                second_command = shlex.split(start_two["approval"]["unlock_command"])[1:]
+                self.assertNotEqual(first_command, second_command)
+                self.assertNotIn("url", start_one["approval"])
+                first.stdin.write(b"find\n")
+                locked = receive(first)
+                self.assertTrue(locked["approval_required"])
+                self.assertEqual(locked["unlock_command"], start_one["approval"]["unlock_command"])
+                self.assertFalse(locked.get("match"))
+                first.stdin.write(b"operator\n")
+                self.assertFalse(receive(first)["ok"])
+                nonterminal = subprocess.run(
+                    [sys.executable, "-m", "vault.cli", *first_command], env=env,
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=8,
+                )
+                self.assertNotEqual(nonterminal.returncode, 0)
+                self.assertNotIn(b"master password:", nonterminal.stderr)
                 otp = totp.code_for(seed, int(time.time() // 30))
-                fields = {"password": password, "code": otp, "minutes": 90}
-                self.assertEqual(post(first_link, "/approve/totp", **fields)["status"], "approved")
+                first_command[-1] = "90"
+                code, output = terminal_unlock(first_command, env, password, otp)
+                self.assertEqual(code, 0, output)
+                self.assertIn(b"unlocked for 90 minutes", output)
+                self.assertNotIn(password.encode(), output)
+                self.assertNotIn(otp.encode(), output)
                 first.stdin.write(b"status\n")
                 second.stdin.write(b"status\n")
                 self.assertGreater(receive(first)["remaining_seconds"], 5300)
                 self.assertFalse(receive(second)["unlocked"])
+                first.stdin.write(b"find\n")
+                self.assertEqual(receive(first)["match"]["name"], "example-dev")
                 for path in runtime.glob("cv-*/broker.sock"):
                     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
                         conn.settimeout(2)
                         conn.connect(str(path))
                         scope.send(conn, {"op": "status"})
                         self.assertFalse(scope.frame(conn)["ok"])
-                with self.assertRaises(HTTPError) as replay:
-                    post(second_link, "/approve/totp", **fields)
-                with replay.exception as response:
-                    self.assertIn("already used", json.load(response)["error"])
+                code, output = terminal_unlock(second_command, env, password, otp)
+                self.assertNotEqual(code, 0, output)
+                self.assertIn(b"already used", output)
                 first.stdin.write(b"exit\n")
                 self.assertEqual(first.wait(timeout=8), 0)
                 self.assertEqual(len(list(runtime.glob("cv-*/broker.sock"))), 1)
