@@ -1,0 +1,20 @@
+[Unit]
+Description=Codex Vault mobile approval relay
+After=network.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+EnvironmentFile=/etc/codex-vault-relay/settings.env
+LoadCredential=devices.json:/etc/codex-vault-relay/devices.json
+ExecStart=@package@/bin/codex-vault relay-serve --origin ${CODEX_VAULT_RELAY_ORIGIN} --devices %d/devices.json
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+UMask=0077
+LimitCORE=0
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

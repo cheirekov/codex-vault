@@ -1,0 +1,24 @@
+[Unit]
+Description=Codex Vault CLI broker
+After=network.target nss-user-lookup.target
+
+[Service]
+Type=exec
+User=codex-vault-broker
+ExecStart=@package@/bin/codex-vault system-serve --operator-uid @operator@
+RuntimeDirectory=codex-vault-system
+RuntimeDirectoryMode=0755
+StateDirectory=codex-vault-system
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/codex-vault-system/production
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

@@ -79,11 +79,24 @@ lock the same Desktop from a terminal:
 ## Run Codex CLI
 
 Install the same marketplace plugin in the Codex configuration used by
-the CLI. Start it with the installed runtime:
+the CLI. For a production CLI, run the broker as a system service with a
+dedicated Linux account. Complete the Bitwarden setup and TOTP enrollment
+below first. Close any running Vault-enabled CLI instances, then run:
 
 ```bash
-"$HOME/.local/share/codex-vault/profile/bin/codex-vault" run -- codex
+package=$(nix build --no-link --print-out-paths "path:$PWD")
+sudo "$package/bin/codex-vault" system-install --operator "$(id -un)"
+/usr/local/bin/codex-vault-system run -- codex
 ```
+
+The installer imports the existing Bitwarden CLI cache, encrypted TOTP
+enrollment, replay state, and routing settings. The system service keeps
+them under `/var/lib/codex-vault-system` with private permissions. It copies
+verified SSH host key metadata and derives route metadata from AWS config.
+It enables the service at boot and preserves imported state on upgrades.
+After installation, keep the production CLI routing and policy files in
+that directory under administrative control. The Desktop broker keeps
+its existing browser flow and its own state.
 
 The first Vault-backed task returns a terminal command for the current
 launch. Leave Codex open. Run the returned command in another terminal
@@ -91,15 +104,19 @@ on the same host, then enter the master password and authenticator code
 at the hidden prompts:
 
 ```bash
-codex-vault unlock --session cv-example --minutes 30
+/usr/local/bin/codex-vault-system unlock --session cv-example --minutes 30
 ```
 
 Use the real session ID from Codex. Set `--minutes` to 30, 60, or 90.
 One approval covers the eligible AWS and SSH entries for this launch.
 A separate launch starts locked even on the same host. Closing Codex
-ends its window and releases the Unix socket. The CLI flow runs over
-that socket. In Desktop, the tool instead returns the browser link
-for the Desktop broker. The tool response tells you where to act.
+ends its window. Before prompting, the system launcher checks the
+protected Unix socket and the broker's kernel-reported UID. It checks
+the same broker PID and start time again before sending credentials.
+Restarting the broker closes all its windows. Use the root-installed
+launcher path from your own trusted terminal. Processes inside the
+approved Codex process tree can use that instance's window. A compromised
+terminal or privileged process is outside this protection.
 
 ### TOTP and SSH
 
@@ -116,7 +133,8 @@ For a new headless host, use `codex-vault setup --server
 https://vault.example.org --totp` to connect the account and enroll the
 authenticator in one setup flow. The TOTP seed is encrypted locally
 under a password-derived key. A code can be used once across all CLI
-launches on this host. Failed attempts are rate-limited.
+launches of the same broker on this host. Failed attempts are rate-limited.
+After a system migration use the system launcher for CLI access.
 
 When Codex CLI runs over SSH, keep its session open and run the returned
 unlock command in a second interactive SSH terminal on the same host.
@@ -181,7 +199,68 @@ response size require a narrower request, such as a byte range where
 supported. After a response or transport error on a change request,
 verify the resource state before retrying.
 
+### Run an AWS SDK tool from Codex
+
+For a Vault environment with a configured AWS role, Codex can use the same
+approved window to launch AWS CLI, OpenTofu, or another tool that supports
+the AWS SDK process credential provider. Codex runs the following from the
+approved instance after resolving the exact environment and account:
+
+```bash
+"$HOME/.local/share/codex-vault/profile/bin/codex-vault" aws exec \
+  --environment example-dev -- aws sts get-caller-identity
+```
+
+Remote Control and CLI instances started with the system broker use
+`/usr/local/bin/codex-vault-system aws exec` on their own host.
+
+For a Nix project, enter the project's dev shell before invoking `aws exec`.
+Use the project's normal plan and apply steps. The launcher passes the
+selected name as `AWS_PROFILE`. If a deploy script requires its own profile
+variable, set that variable to the same name for that command.
+
+The launcher creates a temporary mode-0600 AWS config with a local helper.
+The broker grants that command's process tree verified, short-lived STS role
+credentials. The SDK reads them through a pipe. Persistent AWS profiles and
+the legacy SSH helper are outside this command's credential chain. Use
+reviewed tools and project scripts, since the tool can exercise the role's
+IAM permissions. Keep shell tracing, AWS debug output and commands that dump
+credentials out of this workflow. Locking Vault stops subsequent requests.
+Credentials already held by the SDK keep their AWS-issued expiry. The
+broker refuses a fresh role session when the Vault window is too short to
+fit the minimum AWS session lifetime.
+
 ## Optional phone approval
+
+For approval from a phone without a route to the Codex host, run the packaged
+`codex-vault-relay.service` on a private HTTPS host with a dedicated DNS name.
+Proxy that name to the relay's loopback listener on port 48711. Set
+`CODEX_VAULT_RELAY_ORIGIN` to the exact HTTPS origin in the service's
+`settings.env`. The two devices only need HTTPS access to this host.
+
+Generate one `secrets.token_urlsafe(32)` token for each broker. Store its
+SHA-256 hex digest and a unique, recognizable label in the relay's
+`/etc/codex-vault-relay/devices.json` map. Store the raw token and origin as a
+mode 0600 `relay.json` on the Desktop broker, or pass that file to
+`system-install --relay-config` for the system CLI broker:
+
+```json
+{"origin":"https://approve.vault.example.org","token":"<random broker token>"}
+```
+
+Restart the changed broker. Desktop phone approval uses the existing system
+CLI enrollment on the same host, with one TOTP replay check across both
+flows. The configured Vault account must match. A CLI-only installation
+uses its own enrollment. When MCP returns `mobile_url`, open it in a
+trusted browser, verify the displayed broker and instance, and approve with
+the master password and the Codex Vault authenticator code.
+
+The link lasts two minutes. Its fragment pins the request key on the Codex
+broker. The browser wraps the approval as compact JWE for that key. The
+relay serves the trusted browser code and holds the opaque message in
+memory until it is collected once by the registered broker.
+
+### Direct phone approval on a private network
 
 If a phone has a private network route to the **Desktop host**, place a
 copy of [the example](examples/mobile.json.example) at

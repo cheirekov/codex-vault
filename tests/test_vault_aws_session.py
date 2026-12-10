@@ -89,6 +89,22 @@ class AwsSessionTests(unittest.TestCase):
         })
         self.assertEqual(self.sts.calls, [])
 
+    def test_external_requires_a_role_and_does_not_issue_late_credentials(self):
+        with self.assertRaisesRegex(AwsSessionError, "configured STS role"):
+            self.session.credentials(LOGIN, remaining_seconds=1800, external=True)
+        with self.assertRaisesRegex(AwsSessionError, "Too little Vault time"):
+            self.request(ROLE, remaining=900, external=True)
+        self.assertEqual(self.sts.calls, [])
+
+    def test_external_reuses_a_role_only_while_aws_expiry_fits_the_window(self):
+        issued = self.request(ROLE, external=True)
+        self.clock.advance(30)
+        self.assertEqual(self.request(ROLE, remaining=1770, external=True), issued)
+        self.assertEqual(len(self.sts.calls), 2)
+        with self.assertRaisesRegex(AwsSessionError, "Too little Vault time"):
+            self.request(ROLE, remaining=600, external=True)
+        self.assertEqual(len(self.sts.calls), 2)
+
     def test_landing_and_two_roles_share_mfa_and_cache_role(self):
         login = {**LOGIN, "totp": f"otpauth://totp/AWS?secret={SEED}&algorithm=SHA1&digits=6&period=30"}
         self.clock.advance(1.0)

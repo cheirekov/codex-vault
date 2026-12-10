@@ -9,8 +9,10 @@ import os
 from pathlib import Path
 import re
 import shlex
+import socket
 import socketserver
 import stat
+import struct
 import subprocess
 import threading
 import time
@@ -98,9 +100,14 @@ def descendant(pid, root):
     return False
 
 
-def frame(conn):
-    data = conn.makefile("rb").readline(FRAME_LIMIT + 1)
-    if len(data) > FRAME_LIMIT or not data.endswith(b"\n"):
+def peer_credentials(conn):
+    return struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+
+
+def frame(conn, limit=FRAME_LIMIT):
+    with conn.makefile("rb") as stream:
+        data = stream.readline(limit + 1)
+    if len(data) > limit or not data.endswith(b"\n"):
         raise ValueError("invalid frame")
     obj = json.loads(data)
     if not isinstance(obj, dict):
@@ -186,6 +193,7 @@ class Scope:
         self.approved_ssh = {}
         self.agents = {}
         self.aws = None
+        self.aws_runs = {}
 
     def remaining(self):
         return max(0, math.ceil(self.deadline - boot_time())) if self.token else 0
@@ -198,6 +206,7 @@ class Scope:
             self.aws = None
         self.approved_aws.clear()
         self.approved_ssh.clear()
+        self.aws_runs.clear()
         if self.agents:
             from .ssh_scope import close_agent
             for agent, reply in self.agents.values():
@@ -219,7 +228,7 @@ class Scope:
         remaining = self.remaining()
         return {"unlocked": bool(remaining), "remaining_seconds": remaining}
 
-    def credential(self, profile):
+    def credential(self, profile, *, external=False):
         if profile not in self.approved_aws:
             raise Rejected("This AWS profile has no approval in the current Vault window.")
         route = self.approved_aws[profile]
@@ -227,7 +236,8 @@ class Scope:
         try:
             return self.aws.credentials(
                 item["login"], role_arn=route["role"], mfa_serial=route["mfa"],
-                region=route["region"], duration=900, remaining_seconds=self.remaining(),
+                region=route["region"], duration=900, external=external,
+                remaining_seconds=self.deadline - boot_time() if external else self.remaining(),
             )
         except AwsSessionError as exc:
             raise Rejected(str(exc)) from None

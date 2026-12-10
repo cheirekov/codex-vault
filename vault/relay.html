@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="bg">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="/approval.css">
+  <script src="/relay.js" defer></script>
+  <title>Достъп до Vault за Codex</title>
+</head>
+<body>
+  <main>
+    <h1>Достъп до Vault за Codex</h1>
+    <p id="device"></p>
+    <form id="approve" hidden>
+      <label for="minutes">Достъп за</label>
+      <select id="minutes">
+        <option value="30">30 минути</option>
+        <option value="60">60 минути</option>
+        <option value="90">90 минути</option>
+      </select>
+      <p><label for="password">Главна парола на Vault</label><br>
+        <input id="password" type="password" maxlength="1024" autocomplete="off" required></p>
+      <p><label for="code">Код от Codex Vault в телефона</label><br>
+        <input id="code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6"
+               autocomplete="one-time-code" required></p>
+      <button>Одобри сесията</button>
+    </form>
+    <p id="status" role="status">Зареждане на заявката…</p>
+  </main>
+</body>
+</html>

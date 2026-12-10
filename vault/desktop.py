@@ -3,15 +3,16 @@
 import ctypes
 import difflib
 import getpass
+import hashlib
 from ipaddress import IPv4Address, IPv4Network
 import json
 import os
+import secrets
 from pathlib import Path
 import re
 import signal
 import socket
 import socketserver
-import struct
 import subprocess
 import sys
 import tempfile
@@ -66,6 +67,11 @@ def process_owner(pid):
             if executable == CODEX:
                 arguments = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
                 codex_server |= codex_server_command(arguments)
+        except PermissionError:
+            # A non-dumpable helper still has a kernel-visible parent.
+            # Require both verified executable anchors higher in the tree.
+            pid = current[0]
+            continue
         except OSError:
             return None
         if executable == APP:
@@ -258,8 +264,9 @@ class DesktopScope(scope.Scope):
     mode_name = "desktop"
     instance_label = "Codex Desktop on this Linux host"
 
-    def __init__(self, runtime, bw, home, *, fixture=False):
-        profiles = {} if fixture else scope.aws_profiles(Path("~/.aws/config").expanduser())
+    def __init__(self, runtime, bw, home, *, fixture=False, profiles=None):
+        if profiles is None:
+            profiles = {} if fixture else scope.aws_profiles(Path("~/.aws/config").expanduser())
         policy = {} if fixture else load_policy(home)
         super().__init__(runtime, bw, profiles, home / "bw")
         self.fixture = fixture
@@ -268,6 +275,7 @@ class DesktopScope(scope.Scope):
         self.instance = None
         self.approval = None
         self.mobile_approval = None
+        self.relay = None
 
     def owner(self, pid, *, operator):
         return current_desktop() if operator else process_owner(pid)
@@ -378,6 +386,8 @@ class DesktopScope(scope.Scope):
                         raise scope.Rejected("Bitwarden CLI signed in to the wrong account.")
                     token = open_bw(self.bw, self.appdata, password)
             aws, ssh = self.collect(token)
+            if target.get("cancelled") and target["cancelled"].is_set():
+                raise scope.Rejected("Approval was cancelled. Request a new one in Codex.")
             if not self.instance_alive(root):
                 raise scope.Rejected("That Codex instance has closed.")
             self.close()
@@ -435,6 +445,41 @@ class DesktopScope(scope.Scope):
             raise scope.Rejected("Vault window expired.")
         return route, credentials, identity
 
+    def begin_aws_run(self, environment, pid):
+        route = self.approved_aws.get(scope.checked_name(environment))
+        if not route or not route["role"]:
+            raise scope.Rejected("Select an approved AWS environment with a configured STS role.")
+        current = scope.process(pid)
+        if current is None:
+            raise scope.Rejected("The AWS command launcher has closed.")
+        for ticket, run in list(self.aws_runs.items()):
+            if not scope.descendant(run["root"][0], run["root"]):
+                del self.aws_runs[ticket]
+        if len(self.aws_runs) >= 32:
+            raise scope.Rejected("Too many active Vault-backed AWS commands.")
+        ticket = secrets.token_hex(24)
+        self.aws_runs[ticket] = {"root": (pid, current[1]), "environment": environment, "verified": None}
+        return {"run": ticket, "region": route["region"]}
+
+    def aws_run_request(self, op, ticket, pid):
+        run = self.aws_runs.get(ticket) if isinstance(ticket, str) else None
+        if not run or not scope.descendant(pid, run["root"]):
+            raise scope.Rejected("AWS credentials are available only to the registered Vault command.")
+        launcher = pid == run["root"][0]
+        if op == "aws-run-end" and launcher:
+            del self.aws_runs[ticket]
+            return {}
+        if op != "aws-run-credentials" or launcher:
+            raise scope.Rejected("Only the Vault command's SDK helper can request credentials.")
+        environment = run["environment"]
+        credentials = self.credential(environment, external=True)
+        if not credentials.get("SessionToken") or not credentials.get("Expiration"):
+            raise scope.Rejected("The broker did not issue temporary AWS credentials.")
+        if run["verified"] != credentials["AccessKeyId"]:
+            aws_read.verify_identity(self.approved_aws[environment], credentials)
+            run["verified"] = credentials["AccessKeyId"]
+        return credentials
+
     def aws_call(self, request, *, paginated=False):
         environment = request["environment"]
         if self.fixture:
@@ -485,6 +530,8 @@ class DesktopScope(scope.Scope):
             if op in {"lock", "terminal-lock"}:
                 if self.approval is not None:
                     self.approval.cancel(root)
+                if self.relay is not None:
+                    self.relay.cancel(root)
                 if self.instance == root:
                     self.close()
                 return {"unlocked": False, "remaining_seconds": 0}
@@ -495,7 +542,11 @@ class DesktopScope(scope.Scope):
                 raise scope.Rejected("Vault is locked. Request approval once for this instance.")
             if op == "find":
                 return self.find(message["kind"], message["query"])
-            if op in {"aws-call", "aws-read"}:
+            if op == "aws-run-begin":
+                result = self.begin_aws_run(message.get("environment"), pid)
+            elif op in {"aws-run-end", "aws-run-credentials"}:
+                result = self.aws_run_request(op, message.get("run"), pid)
+            elif op in {"aws-call", "aws-read"}:
                 result = self.aws_call(message["request"], paginated=op == "aws-read")
                 if not self.remaining():
                     # Preserve the outcome of an AWS request that already ran.
@@ -516,16 +567,43 @@ class DesktopScope(scope.Scope):
     def approval_options(self, root):
         url = self.approval.request({"root": root, "label": self.instance_label})
         links = {"url": url}
-        if self.mobile_approval is not None:
+        if self.relay is not None:
+            from .system_broker import request
+
+            def verify(payload):
+                password, code = payload["password"], payload["code"]
+                result, _ = request("verify-mobile-totp", password=password, code=code,
+                                    context=hashlib.sha256(envelope_context(self.policy)).hexdigest())
+                if not result.get("verified"):
+                    raise scope.Rejected("The system broker rejected the authenticator code.")
+                return password.encode()
+
+            self.share_mobile(links, root, f"Desktop {root[0]}", verify)
+        elif self.mobile_approval is not None:
             links["mobile_url"] = self.mobile_approval.link(url.split("#", 1)[1])
         return links
+
+    def share_mobile(self, links, root, label, verify):
+        if self.relay is None:
+            return
+
+        def unlock(payload, cancelled):
+            if not self.instance_alive(root) or cancelled.is_set():
+                raise scope.Rejected("That Codex instance has closed.")
+            password = verify(payload)
+            self.open({"root": root, "minutes": payload["minutes"], "cancelled": cancelled}, password)
+
+        try:
+            links["mobile_url"] = self.relay.offer(root, label, unlock)
+        except scope.Rejected as error:
+            links["mobile_error"] = str(error)
 
 
 class DesktopHandler(socketserver.BaseRequestHandler):
     def handle(self):
         conn = self.request
         conn.settimeout(4)
-        pid, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        pid, uid, _ = scope.peer_credentials(conn)
         if uid != self.server.operator:
             return
         try:
@@ -542,6 +620,7 @@ class DesktopHandler(socketserver.BaseRequestHandler):
 
 
 def desktop_serve(args, home):
+    from .relay import BrokerRelay, MOBILE_UNAVAILABLE
     key = home / "security-key.json"
     if not key.is_file():
         raise scope.Rejected("Enroll an external security key before starting the Desktop broker.")
@@ -549,6 +628,10 @@ def desktop_serve(args, home):
     path.parent.mkdir(mode=0o700, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="vd-", dir=path.parent) as runtime:
         desktop = DesktopScope(runtime, args.bw, home, fixture=args.fixture)
+        try:
+            desktop.relay = BrokerRelay.load(home)
+        except scope.Rejected:
+            print(MOBILE_UNAVAILABLE, file=sys.stderr)
         context = b"fixture" if args.fixture else envelope_context(desktop.policy)
         desktop.approval = Approval(key, context=context, unlock=desktop.open)
         http = serve(desktop.approval)

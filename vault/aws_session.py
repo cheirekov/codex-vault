@@ -126,7 +126,7 @@ class AwsSession:
 
     def credentials(
         self, login, *, role_arn=None, mfa_serial=None, region=None,
-        duration=900, remaining_seconds,
+        duration=900, remaining_seconds, external=False,
     ):
         """Return a version 1 credential_process dictionary for a Vault login.
 
@@ -146,9 +146,11 @@ class AwsSession:
         with self._lock:
             self._deadline = min(self._deadline, deadline)
             self._remaining()
-            return self._credentials(login, role_arn, mfa_serial, region, duration)
+            return self._credentials(login, role_arn, mfa_serial, region, duration, external)
 
-    def _credentials(self, login, role_arn, mfa_serial, region, duration):
+    def _credentials(self, login, role_arn, mfa_serial, region, duration, external):
+        if external and not role_arn:
+            raise AwsSessionError("External AWS tools require a configured STS role.")
         if not isinstance(login, Mapping):
             raise AwsSessionError("AWS vault login requires an access key and secret key.")
         key, secret = login.get("username"), login.get("password")
@@ -172,9 +174,12 @@ class AwsSession:
         if role_arn is not None:
             cached_role = self._roles.get(role_key)
             if cached_role is not None and self._aws_remaining(cached_role) > _REFRESH_MARGIN:
-                return self._output(cached_role)
+                if not external or cached_role.monotonic_expiry <= self._deadline:
+                    return self._output(cached_role)
             self._roles.pop(role_key, None)
 
+        if external and self._remaining() < _MIN_STS_DURATION + _REFRESH_MARGIN:
+            raise AwsSessionError("Too little Vault time remains for a new STS role session. Renew the Vault window.")
         if totp_key is not None:
             landing = self._landing_session(identity, source, region, totp_key)
             if role_arn is None:
@@ -182,11 +187,17 @@ class AwsSession:
             source = landing.credentials
 
         client = self._client(source, region)
-        seconds = max(_MIN_STS_DURATION, min(duration, math.ceil(self._remaining())))
+        remaining = self._remaining()
+        if external and remaining < _MIN_STS_DURATION + _REFRESH_MARGIN:
+            raise AwsSessionError("Too little Vault time remains for a new STS role session. Renew the Vault window.")
+        limit = math.floor(remaining - _REFRESH_MARGIN) if external else math.ceil(remaining)
+        seconds = max(_MIN_STS_DURATION, min(duration, limit))
         role = self._issue(
             "AssumeRole", client.assume_role, RoleArn=role_arn,
             RoleSessionName="vault-codex", DurationSeconds=seconds,
         )
+        if external and role.monotonic_expiry > self._deadline:
+            raise AwsSessionError("The issued AWS session exceeds the Vault window. Renew the Vault window.")
         result = self._output(role)
         self._roles[role_key] = role
         return result

@@ -8,14 +8,21 @@ import socket
 from mcp.server.fastmcp import FastMCP
 
 from .desktop import endpoint
-from .cli_session import SOCKET_ENV
-from .scope import RESPONSE_LIMIT, send
+from .cli_session import SESSION_ENV, SOCKET_ENV
+from .scope import RESPONSE_LIMIT, Rejected, send
+from . import system_broker
 
 mcp = FastMCP("vault-desktop")
 
 
 def call(op, **fields):
     cli_socket = os.environ.get(SOCKET_ENV) if not op.startswith("terminal-") else None
+    cli_session = os.environ.get(SESSION_ENV)
+    if cli_session or cli_socket == str(system_broker.ENDPOINT):
+        try:
+            return system_broker.request(op, session=cli_session, **fields)[0]
+        except Rejected as error:
+            return {"error": str(error)}
     try:
         with socket.socket(socket.AF_UNIX) as conn:
             conn.settimeout(45)
@@ -41,7 +48,7 @@ def vault_status() -> dict:
 
 @mcp.tool()
 def vault_request_approval() -> dict:
-    """Relay the broker's approval URL or unlock_command. The operator runs the command in their own terminal on unlock_host."""
+    """Relay mobile_url for phone approval, url for Desktop YubiKey, or unlock_command for the operator's terminal on unlock_host. Let the operator choose."""
     return call("request-approval")
 
 

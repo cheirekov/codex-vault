@@ -2,7 +2,7 @@
   "mcpServers": {
     "vault-desktop": {
       "command": "/bin/sh",
-      "env_vars": ["CODEX_VAULT_CLI_SOCKET"],
+      "env_vars": ["CODEX_VAULT_CLI_SOCKET", "CODEX_VAULT_CLI_SESSION"],
       "args": [
         "-c",
         "exec \"$HOME/.local/share/codex-vault/profile/bin/codex-vault\" desktop-mcp"
